@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # define parameters
-N_RUNS=9
+N_RUNS=10
 DATA_PATH=data/log-jam-sims
 RECOMB=0.0000001
 LOCI=4

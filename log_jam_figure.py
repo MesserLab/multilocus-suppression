@@ -1,10 +1,13 @@
-"""Log-jam haplotype figure: haplotype frequency vs generation, with haplotype
-cartoons at time points between the arrivals of persistent haplotypes. Reads
-the per-generation HAPLOTYPES blocks that SLiM prints when
-PRINT_COMMON_HAPLOTYPES=T (see log_jam_sims.sh).
+"""Log-jam haplotype figure: haplotype frequency vs generation, with a cartoon
+of the haplotypes above each steady state, and the genetic load underneath.
+Reads the per-generation output that SLiM prints when PRINT_COMMON_HAPLOTYPES=T
+(see log_jam_sims.sh).
 
-Usage: python log_jam_figure.py N   (data/log-jam-sims/log-jam-simN.txt ->
-                                     figures/log-jam-sims/log-jam-simN.pdf)"""
+Usage:
+  python log_jam_figure.py N      one run: data/log-jam-sims/log-jam-simN.txt
+                                  -> figures/log-jam-sims/log-jam-simN.pdf
+  python log_jam_figure.py 0 2    several runs stacked, with panel letters
+                                  -> figures/log-jam-sims/log-jam-sim0-2.pdf"""
 
 import os
 import re
@@ -21,13 +24,8 @@ plt.rcParams.update({
     "pdf.fonttype": 42,
 })
 
-# set up the argument parser
-parser = argparse.ArgumentParser()
-parser.add_argument("hap_run", type=int, help="The haplotype run number (integer)")
-args = parser.parse_args()
-
-HAP_FILE = f"data/log-jam-sims/log-jam-sim{args.hap_run}.txt"
-SAVE_PATH = f"figures/log-jam-sims/log-jam-sim{args.hap_run}.pdf"
+DATA_DIR = "data/log-jam-sims"
+FIG_DIR = "figures/log-jam-sims"
 
 # True: haplotypes include the drive site (d_rddr and r_rddr are different
 #       haplotypes, and the cartoons draw the drive site as well)
@@ -47,27 +45,48 @@ DISRUPT_RED = "#e8302a"
 DRIVE_RED = "#e8302a"
 DRIVE_WT_BLACK = "#111111"
 
-# a haplotype is persistent if its frequency stays >= MIN_FREQ for at least
-# MIN_GENS generations in a row; it arises at the start of that stretch.
-# Arrivals closer together than MIN_GENS count as one (the founders and early
-# recombinants all appear while the drive spreads). Time points go midway
-# between arrivals; their cartoons show the persistent haplotypes still there.
+# A steady state is a stretch of at least MIN_GENS generations during which
+# the set of haplotypes at frequency >= MIN_FREQ doesn't change. It must begin
+# with a loss (a haplotype falling below MIN_FREQ) and end with an arrival (a
+# new haplotype rising above it); stretches that begin with an arrival and end
+# with a loss are transitions between steady states. The first steady state,
+# and one that lasts until the end of the run, are exempt.
+# A haplotype's line is drawn while it is persistent: from when it appears
+# until it drops to 0, if it stays >= MIN_FREQ for MIN_GENS generations in a
+# row in between (one that drops to 0 and re-enters is judged again).
 MIN_FREQ = 0.05
 MIN_GENS = 200
-# boxes are sized as if there were at least this many cartoons in the row
-MIN_CARTOON_COLS = 4
+
+# recombination events drawn between the cartoons in the combined (main)
+# figure, per simulation: (parent, parent, recombinant product)
+RECOMBINATIONS = {
+    0: [("rddd", "dddr", "rddr"),     # blue + pink -> orange
+        ("rddr", "drdd", "rrdd"),     # orange + yellow -> light blue
+        ("rddr", "rrdd", "rrdr")],    # orange + light blue -> purple
+    2: [("rrdd", "ddrr", "rrrr")],    # blue + yellow -> green
+}
+LINE_GRAY = "#9a9a9a"   # dashed transition lines and recombination lines
 
 # figure layout, in inches. The cartoon boxes get taller with the largest
 # number of haplotypes shown in any cartoon, and the figure height follows.
 FIG_WIDTH_IN = 12.0
-PLOT_HEIGHT_IN = 3.9         # frequency plot
-GAP_IN = 0.68                # between the cartoon row and the frequency plot
+PLOT_HEIGHT_IN = 3.9         # haplotype frequency panel
+LOAD_HEIGHT_IN = 1.5         # genetic load panel underneath it
+PANEL_GAP_IN = 0.45          # between the frequency and genetic load panels
+GAP_IN = 0.2                 # between the cartoon row and the frequency plot
+BLOCK_GAP_IN = 0.45          # between runs stacked in one figure
 MARGIN_TOP_IN = 0.2
 MARGIN_BOTTOM_IN = 0.7       # room for the x-axis label
-BOX_TITLE_IN = 0.30          # box top -> centre of the "Generation N" title
-BOX_FIRST_ROW_IN = 0.65      # box top -> first haplotype row
+LOAD_COLOR = "#333333"
+BOX_FIRST_ROW_IN = 0.31      # box top -> first haplotype row
 BOX_ROW_IN = 0.35            # spacing between haplotype rows
 BOX_BOTTOM_IN = 0.31         # last haplotype row -> box bottom
+BOX_PAD_IN = 0.18            # box side -> haplotype (left and right)
+BOX_SPACE_IN = 0.15          # minimum space between neighbouring boxes
+SITE_W_IN = 0.25             # one target site segment
+SITE_GAP_IN = 0.045          # between target site segments
+TAB_W_IN = 0.115             # coloured tab identifying the haplotype
+TAB_OFFSET_IN = 0.23         # tab left edge -> first site
 KEY_LINE_IN = 0.27           # line spacing in the site key
 # the site key is top-aligned with the cartoon boxes and right-aligned with
 # the line-plot legend
@@ -109,6 +128,18 @@ def parse_haplotypes(path, show_drive=SHOW_DRIVE_SITE):
     return df.interpolate(limit_area="inside").fillna(0.0)
 
 
+def parse_genetic_load(path):
+    """Genetic load each generation, from SLiM's "GEN:: ..." lines."""
+    load = {}
+    with open(path) as fh:
+        for line in fh:
+            if line.startswith("GEN::"):
+                fields = line.split()
+                load[int(fields[1])] = float(
+                    fields[fields.index("GENETIC_LOAD:") + 1])
+    return pd.Series(load).sort_index()
+
+
 def target_sites(hap):
     """Target-site part of a haplotype name ("d_rddr" -> "rddr")."""
     return hap.split("_")[-1]
@@ -148,57 +179,71 @@ def persistent_episodes(df, min_freq=MIN_FREQ, min_gens=MIN_GENS):
     return keep, sorted(arrivals)
 
 
-def detect_events(df, min_freq=MIN_FREQ, min_gens=MIN_GENS):
-    """Find the time points to depict.
+def detect_states(df, min_freq=MIN_FREQ, min_gens=MIN_GENS):
+    """Find the steady states (see the comment at MIN_FREQ / MIN_GENS).
 
-    Arrivals of persistent episodes (see persistent_episodes) closer together
-    than `min_gens` are merged. A time point goes midway between one arrival
-    and the next, and midway between the last arrival and the end of the run
-    (or at the end, if a haplotype is fixed there). Its cartoon shows every
-    haplotype in a persistent episode at that generation.
-
-    Returns (events, colors, keep): events is a list of (gen, haplotypes);
-    colors maps each haplotype in a cartoon to its colour; keep is from
-    persistent_episodes() (where to draw the lines).
+    Returns (states, colors): states is a list of (first gen, last gen,
+    haplotypes at >= min_freq); colors maps each of those haplotypes to its
+    colour.
     """
-    keep, arrivals = persistent_episodes(df, min_freq, min_gens)
-    if not arrivals:
-        raise RuntimeError("no persistent haplotypes; try lowering MIN_FREQ "
-                           "or MIN_GENS")
-    first_arrival = {}
-    for t, h in arrivals:
-        first_arrival.setdefault(h, t)
-    times = [t for t, _ in arrivals]
-    merged = [times[0]]                    # last arrival of each merged group
-    for t in times[1:]:
-        if t - merged[-1] < min_gens:
-            merged[-1] = t
-        else:
-            merged.append(t)
-    bounds = merged + [df.index[-1]]
-
-    def segregating(gen):
-        return sorted(keep.columns[keep.loc[gen].values])
-
-    events = [(int((a + b) // 2), segregating((a + b) // 2))
-              for a, b in zip(bounds[:-1], bounds[1:])]
-    # if the run ends with a haplotype fixed, the last time point is the
-    # final generation (showing just the fixed haplotype)
-    last = df.index[-1]
-    if df.loc[last].max() >= 1.0 - 1e-9:
-        events[-1] = (int(last), segregating(last))
+    gens = df.index.values
+    above = df.values >= min_freq
+    sets = [frozenset(df.columns[row]) for row in above]
+    # stretches with an unchanged set lasting min_gens; brief flickers of a
+    # haplotype around min_freq in between are ignored (neighbouring stretches
+    # with the same set are joined)
+    runs = []
+    start = 0
+    for i in range(1, len(sets) + 1):
+        if i == len(sets) or sets[i] != sets[start]:
+            if i - start >= min_gens and sets[start]:
+                if runs and runs[-1][2] == sets[start]:
+                    runs[-1][1] = i - 1
+                else:
+                    runs.append([start, i - 1, sets[start]])
+            start = i
+    states = []
+    for k, (a, b, cur) in enumerate(runs):
+        lost = k == 0 or bool(runs[k - 1][2] - cur)
+        arrived = (k == len(runs) - 1 and b == len(gens) - 1) or (
+            k + 1 < len(runs) and bool(runs[k + 1][2] - cur))
+        if lost and arrived:
+            states.append((int(gens[a]), int(gens[b]), sorted(cur)))
+    if not states:
+        raise RuntimeError("no steady states; try lowering MIN_FREQ or "
+                           "MIN_GENS")
 
     def sort_key(h):
         t = target_sites(h)
         return (t.index("r") if "r" in t else len(t), t, drive_site(h) or "")
 
-    # founders (first time point) by position of their r, then the other
-    # cartoon haplotypes in the order they arise
-    order = sorted(events[0][1], key=sort_key)
-    later = {h for _, haps in events for h in haps} - set(order)
-    order += sorted(later, key=lambda h: (first_arrival[h], h))
+    # haplotypes of the first steady state by position of their r, then the
+    # others in the order their steady states come
+    order = sorted(states[0][2], key=sort_key)
+    for _, _, haps in states[1:]:
+        order += sorted(set(haps) - set(order))
     colors = {h: PALETTE[i % len(PALETTE)] for i, h in enumerate(order)}
-    return events, colors, keep
+    return states, colors
+
+
+def transition_gens(df, states):
+    """One generation per transition between consecutive steady states, where
+    the haplotypes being replaced cross the ones replacing them: for each pair
+    (new haplotype, lost haplotype), the first generation between the two
+    states at which the new one is at least as frequent (or, if they never
+    cross, where they are closest); the transition is the average over pairs."""
+    lines = []
+    for (_, end, old), (start, _, new) in zip(states[:-1], states[1:]):
+        window = df.loc[end:start]
+        crossings = []
+        for a in set(new) - set(old):
+            for l in set(old) - set(new):
+                diff = (window[a] - window[l]).values
+                i = np.argmax(diff >= 0) if (diff >= 0).any() \
+                    else np.argmin(np.abs(diff))
+                crossings.append(window.index[i])
+        lines.append(int(round(np.mean(crossings))))
+    return lines
 
 
 def draw_site(ax, x0, x1, y, state, lw=3, ms=9):
@@ -224,17 +269,23 @@ def draw_drive_site(ax, x0, x1, y, state, lw=3, ms=9):
 
 
 def haplotype_layout(hap):
-    """Segment width, gap and extra gap after the drive site; segments are
-    shrunk when the drive site is drawn so the row still fits in the box."""
+    """Segment width, gap and extra gap after the drive site (inches);
+    segments are a little narrower when the drive site is drawn."""
     if drive_site(hap) is None:
-        return 0.11, 0.02, 0.0
-    return 0.10, 0.02, 0.04
+        return SITE_W_IN, SITE_GAP_IN, 0.0
+    return 0.23, SITE_GAP_IN, 0.09
 
 
 def haplotype_width(hap):
+    """Width (inches) of a haplotype's sites, not counting its tab."""
     site_w, gap, drive_gap = haplotype_layout(hap)
     n = len(target_sites(hap)) + (drive_site(hap) is not None)
     return n * site_w + (n - 1) * gap + drive_gap
+
+
+def box_width_in(haps):
+    """Width (inches) of a cartoon box fitting the widest of these haplotypes."""
+    return TAB_OFFSET_IN + max(map(haplotype_width, haps)) + 2 * BOX_PAD_IN
 
 
 def box_height_in(n_rows):
@@ -245,10 +296,10 @@ def box_height_in(n_rows):
 def draw_haplotype(ax, x, y, hap, color, tab_h=0.16):
     """Coloured identity tab (matches the line plot) + the sites (drive site
     first, if the haplotype has one). The target sites are linked, so they
-    sit on one continuous blue line."""
+    sit on one continuous blue line. x and y are in inches."""
     site_w, gap, drive_gap = haplotype_layout(hap)
-    ax.add_patch(FancyBboxPatch((x - 0.1, y - tab_h / 2), 0.05, tab_h,
-                                boxstyle="round,pad=0,rounding_size=0.015",
+    ax.add_patch(FancyBboxPatch((x - TAB_OFFSET_IN, y - tab_h / 2), TAB_W_IN,
+                                tab_h, boxstyle="round,pad=0,rounding_size=0.035",
                                 fc=color, ec="none", zorder=2))
     if drive_site(hap) is not None:
         draw_drive_site(ax, x, x + site_w, y, drive_site(hap))
@@ -261,32 +312,41 @@ def draw_haplotype(ax, x, y, hap, color, tab_h=0.16):
         draw_site(ax, x0, x0 + site_w, y, s)
 
 
-def draw_cartoon(ax, gen, haps, colors, height_in):
-    """x runs 0-1 across the box; y is in inches from the box bottom."""
-    ax.set_xlim(0, 1)
+def draw_cartoon(ax, haps, colors, width_in, height_in):
+    """Axes coordinates are inches from the box's bottom-left corner."""
+    ax.set_xlim(0, width_in)
     ax.set_ylim(0, height_in)
     ax.axis("off")
-    ax.add_patch(FancyBboxPatch((0.02, 0.02), 0.96, 0.96,
-                                boxstyle="round,pad=0,rounding_size=0.04",
-                                fc="#f7f7f5", ec="#cfcfcf", lw=1.0,
-                                transform=ax.transAxes))
-    ax.text(0.5, height_in - BOX_TITLE_IN, f"Generation {gen}", fontsize=13,
-            fontweight="bold", ha="center", va="center")
-    x = 0.5 - haplotype_width(haps[0]) / 2 + 0.025
+    ax.add_patch(FancyBboxPatch((0.02, 0.02), width_in - 0.04, height_in - 0.04,
+                                boxstyle="round,pad=0,rounding_size=0.09",
+                                fc="#f7f7f5", ec="#cfcfcf", lw=1.0))
+    # haplotypes (with their tabs) centred in the box
+    x = (width_in - haplotype_width(haps[0]) + TAB_OFFSET_IN) / 2
     for k, hap in enumerate([h for h in colors if h in haps]):
         y = height_in - BOX_FIRST_ROW_IN - k * BOX_ROW_IN
         draw_haplotype(ax, x, y, hap, colors[hap])
 
 
-def make_haplotype_figure(hap_file=HAP_FILE, save_path=SAVE_PATH,
-                          show_drive=SHOW_DRIVE_SITE):
-    df = parse_haplotypes(hap_file, show_drive=show_drive)
-    events, colors, keep = detect_events(df)
-    shown = df.where(keep)                 # NaN outside persistent episodes
-    for gen, haps in events:
-        print(f"time point at gen {gen}: {len(haps)} haplotypes ({', '.join(haps)})")
 
-    # site key entries: (draw function or None for a header, state, label)
+
+def load_run(n, show_drive=SHOW_DRIVE_SITE):
+    """Read one simulation and find its steady states and the transitions
+    between them."""
+    path = f"{DATA_DIR}/log-jam-sim{n}.txt"
+    df = parse_haplotypes(path, show_drive=show_drive)
+    states, colors = detect_states(df)
+    transitions = transition_gens(df, states)
+    keep, _ = persistent_episodes(df)
+    for a, b, haps in states:
+        print(f"sim{n}: steady state, generations {a}-{b}: {', '.join(haps)}")
+    print(f"sim{n}: transitions at generations {transitions}")
+    return {"df": df, "shown": df.where(keep),   # NaN when not persistent
+            "load": parse_genetic_load(path), "states": states,
+            "transitions": transitions, "colors": colors}
+
+
+def site_key(colors, show_drive):
+    """Site key entries: (draw function or None for a header, state, label)."""
     key = []
     if show_drive:
         drive_states = sorted({drive_site(h) for h in colors},
@@ -298,100 +358,214 @@ def make_haplotype_figure(hap_file=HAP_FILE, save_path=SAVE_PATH,
     key += [(None, None, "Target site"),
             (draw_site, "r", "resistance (r)"),
             (draw_site, "d", "disrupted (d)")]
-    key_h_in = len(key) * KEY_LINE_IN
+    return key
 
-    # vertical layout in inches; boxes fit the largest cartoon, and the gap
-    # grows if the site key would otherwise hang down into the plot legend
-    box_h_in = box_height_in(max(len(haps) for _, haps in events))
-    gap_in = max(GAP_IN, key_h_in - box_h_in + 0.2)
-    fig_h_in = (MARGIN_TOP_IN + box_h_in + gap_in + PLOT_HEIGHT_IN
-                + MARGIN_BOTTOM_IN)
-    fig = plt.figure(figsize=(FIG_WIDTH_IN, fig_h_in))
-    left, right = 0.07, 0.9            # figure fractions (width is fixed)
-    plot_y0 = MARGIN_BOTTOM_IN / fig_h_in
-    box_y0 = (MARGIN_BOTTOM_IN + PLOT_HEIGHT_IN + gap_in) / fig_h_in
-    box_top = box_y0 + box_h_in / fig_h_in
-    ax = fig.add_axes([left, plot_y0, right - left, PLOT_HEIGHT_IN / fig_h_in])
 
-    # cartoon boxes are sized for at least MIN_CARTOON_COLS per row; with
-    # fewer steady states they keep that width and are centred
-    n_cols = max(len(events), MIN_CARTOON_COLS)
-    wspace = 0.12                      # gap between boxes / box width
-    box_w = (right - left) / (n_cols + wspace * (n_cols - 1))
-    pitch = box_w * (1 + wspace)
-    x_start = left + (n_cols - len(events)) / 2 * pitch
-    # each box is sized to its own cartoon and hangs from a shared top edge;
-    # the tallest box sets the space reserved above the plot
-    for i, (gen, haps) in enumerate(events):
-        h_in = box_height_in(len(haps))
-        cax = fig.add_axes([x_start + i * pitch, box_top - h_in / fig_h_in,
-                            box_w, h_in / fig_h_in])
-        draw_cartoon(cax, gen, haps, colors, h_in)
+def block_layout(run, key_h_in=0.0):
+    """Heights (inches) of one run's block: cartoon row, frequency panel and
+    genetic load panel. The gap under the cartoons grows if the site key
+    (drawn beside the cartoons) would otherwise hang into the plot legend."""
+    box_h = box_height_in(max(len(haps) for _, _, haps in run["states"]))
+    gap = max(GAP_IN, key_h_in - box_h + 0.2)
+    total = (box_h + gap + PLOT_HEIGHT_IN + PANEL_GAP_IN + LOAD_HEIGHT_IN
+             + MARGIN_BOTTOM_IN)
+    return {"box_h": box_h, "gap": gap, "total": total}
 
-    # only haplotypes that appear in a cartoon are plotted, and only during
-    # their persistent episodes (not before entering, after exiting, or when
-    # they re-enter briefly)
+
+def place_boxes(centers, width, space, lo, hi):
+    """Left edges for boxes of the given width, each centred on its target if
+    possible. Overlapping neighbours (closer than `space`) are pushed apart
+    equally, just far enough, and boxes are kept within [lo, hi]."""
+    x = [c - width / 2 for c in centers]
+    for _ in range(1000):
+        moved = False
+        for i in range(len(x) - 1):
+            overlap = x[i] + width + space - x[i + 1]
+            if overlap > 1e-9:
+                x[i] -= overlap / 2
+                x[i + 1] += overlap / 2
+                moved = True
+        if x[0] < lo:
+            x[0], moved = lo, True
+        if x[-1] + width > hi:
+            x[-1], moved = hi - width, True
+        if not moved:
+            break
+    return x
+
+
+def draw_block(fig, run, layout, bottom_in, load_ymax, key=None,
+               letter_room=False):
+    """Draw one run (cartoons, frequency panel, genetic load panel) with its
+    bottom edge `bottom_in` inches above the bottom of the figure. Returns
+    the two panels' axes and the top of the cartoon row (figure fraction).
+    letter_room: keep the cartoons clear of a panel letter at the top left."""
+    fig_w, fig_h = fig.get_figwidth(), fig.get_figheight()
+    df, states, colors = run["df"], run["states"], run["colors"]
     gens = df.index.values
+    left, right = 0.07, 0.9            # figure fractions (width is fixed)
+    y = bottom_in + MARGIN_BOTTOM_IN
+    lax = fig.add_axes([left, y / fig_h, right - left, LOAD_HEIGHT_IN / fig_h])
+    y += LOAD_HEIGHT_IN + PANEL_GAP_IN
+    ax = fig.add_axes([left, y / fig_h, right - left, PLOT_HEIGHT_IN / fig_h],
+                      sharex=lax)
+    y += PLOT_HEIGHT_IN + layout["gap"]
+    box_top = (y + layout["box_h"]) / fig_h
+
+    # haplotype frequencies: only haplotypes in a cartoon, while persistent
     for hap, color in colors.items():
-        ax.plot(gens, shown[hap].values, color=color, lw=2, label=hap,
-                zorder=2)
+        ax.plot(gens, run["shown"][hap].values, color=color, lw=2, label=hap,
+                zorder=2, clip_on=False)
+    lax.plot(run["load"].index, run["load"].values, color=LOAD_COLOR, lw=1.5,
+             zorder=2, clip_on=False)
 
-    # generation labels; nudge apart neighbours closer than 6% of the x-range
-    event_gens = [gen for gen, _ in events]
-    close = 0.06 * gens[-1]
-    for i, gen in enumerate(event_gens):
-        ha = "center"
-        if i + 1 < len(event_gens) and event_gens[i + 1] - gen < close:
-            ha = "right"
-        elif i > 0 and gen - event_gens[i - 1] < close:
-            ha = "left"
-        ax.axvline(gen, color="#9a9a9a", ls="--", lw=1, zorder=0,
-                   clip_on=False)      # stays whole at the right edge
-        ax.text(gen, 1.02, str(gen), transform=ax.get_xaxis_transform(),
-                ha=ha, va="bottom", fontsize=12, fontweight="bold")
+    # one dashed line per transition between steady states, on both panels
+    for g in run["transitions"]:
+        for axis in (ax, lax):
+            axis.axvline(g, color=LINE_GRAY, ls="--", lw=1, zorder=0)
 
-    ax.set_xlim(0, gens[-1])
-    # headroom above the highest line; up to 1.03 so lines at fixation
-    # aren't clipped while the top tick stays at 1.0
-    ax.set_ylim(0, min(1.03, 1.08 * np.nanmax(shown[list(colors)].values)))
-    ax.set_xlabel("Generation", fontsize=14)
+    lax.set_xlim(0, gens[-1])
+    ax.set_ylim(0, 1)
+    lax.set_ylim(0, load_ymax)
+    lax.set_yticks(np.arange(0, load_ymax + 1e-9, 0.1 if load_ymax <= 0.5
+                             else 0.2))
+    for axis in (ax, lax):
+        axis.yaxis.set_major_formatter("{x:.1f}")
+        # same offset in inches for both panels, so the y labels line up
+        axis.yaxis.set_label_coords(-0.55 / ((right - left) * fig_w), 0.5)
+    ax.tick_params(labelbottom=False)
+    lax.set_xlabel("Generation", fontsize=14)
     ax.set_ylabel("Haplotype frequency", fontsize=14)
-    leg = ax.legend(loc="upper left", bbox_to_anchor=(1.06, 1.0),
+    lax.set_ylabel("Genetic load", fontsize=14)
+    leg = ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0),
                     frameon=False, prop={"family": "monospace", "size": 11},
                     handlelength=1.5)
 
-    # site key, drawn with the same marks as the cartoons; its top is level
-    # with the box tops (offset by the box outline inset)
-    key_w = 0.1                        # figure fraction; fixes the mark size
-    inset = 0.02 * box_h_in / fig_h_in
-    kax = fig.add_axes([0.905, box_top - inset - key_h_in / fig_h_in, key_w,
-                        key_h_in / fig_h_in])
-    kax.set_xlim(0, 1)
-    kax.set_ylim(0, len(key))
-    kax.axis("off")
-    key_texts = []
-    for k, (draw, state, label) in enumerate(key):
-        y = len(key) - k - 0.5
-        if draw is None:
-            key_texts.append(kax.text(0.0, y, label, fontsize=11,
-                                      fontweight="bold", va="center"))
-        else:
-            draw(kax, 0.0, 0.22, y, state)
-            key_texts.append(kax.text(0.3, y, label, fontsize=10,
-                                      va="center"))
-
-    # shift the key so its right edge lines up with the legend's right edge
     fig.canvas.draw()
-    to_fig = fig.transFigure.inverted()
-    leg_right = max(to_fig.transform(t.get_window_extent())[1, 0]
-                    for t in leg.get_texts())
-    key_right = max(to_fig.transform(t.get_window_extent())[1, 0]
-                    for t in key_texts)
-    pos = kax.get_position()
-    kax.set_position([pos.x0 + leg_right - key_right, pos.y0, pos.width,
-                      pos.height])
+    inv = fig.transFigure.inverted()
+    box_hi = right                     # boxes stay left of this
+    if key:
+        # site key, drawn with the same marks as the cartoons; top-aligned
+        # with the boxes (offset by the box outline inset) and right-aligned
+        # with the legend
+        key_h_in = len(key) * KEY_LINE_IN
+        kax = fig.add_axes([0.905, box_top - 0.02 / fig_h - key_h_in / fig_h,
+                            0.1, key_h_in / fig_h])
+        kax.set_xlim(0, 1)
+        kax.set_ylim(0, len(key))
+        kax.axis("off")
+        key_texts = []
+        for k, (draw, state, label) in enumerate(key):
+            ky = len(key) - k - 0.5
+            if draw is None:
+                key_texts.append(kax.text(0.0, ky, label, fontsize=11,
+                                          fontweight="bold", va="center"))
+            else:
+                draw(kax, 0.0, 0.22, ky, state)
+                key_texts.append(kax.text(0.3, ky, label, fontsize=10,
+                                          va="center"))
+        fig.canvas.draw()
+        leg_right = max(inv.transform(t.get_window_extent())[1, 0]
+                        for t in leg.get_texts())
+        key_right = max(inv.transform(t.get_window_extent())[1, 0]
+                        for t in key_texts)
+        pos = kax.get_position()
+        kax.set_position([pos.x0 + leg_right - key_right, pos.y0, pos.width,
+                          pos.height])
+        box_hi = min(right, pos.x0 + leg_right - key_right
+                     - BOX_SPACE_IN / fig_w)
 
-    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    # cartoon boxes, each centred over its steady state (between transition
+    # lines, or a line and the end of the plot) and shifted only as far as
+    # needed to clear its neighbours. They may extend left of the plot as far
+    # as the y-axis label (leaving room for a panel letter there), but not
+    # past the right end of the plot or into the site key. Each box hangs
+    # from a shared top edge.
+    box_lo = inv.transform(ax.yaxis.label.get_window_extent())[0, 0]
+    if letter_room:
+        box_lo += 0.3 / fig_w
+    box_w_in = box_width_in([h for _, _, haps in states for h in haps])
+    to_fig = lambda g: left + (right - left) * g / gens[-1]
+    bounds = [gens[0]] + run["transitions"] + [gens[-1]]
+    centers = [to_fig((a + b) / 2) for a, b in zip(bounds[:-1], bounds[1:])]
+    xs = place_boxes(centers, box_w_in / fig_w, BOX_SPACE_IN / fig_w,
+                     box_lo, box_hi)
+    rows = []      # per box: haplotype -> (box left, box right, row y), fig
+    for x, (_, _, haps) in zip(xs, states):
+        h_in = box_height_in(len(haps))
+        cax = fig.add_axes([x, box_top - h_in / fig_h, box_w_in / fig_w,
+                            h_in / fig_h])
+        draw_cartoon(cax, haps, colors, box_w_in, h_in)
+        order = [h for h in colors if h in haps]       # as draw_cartoon
+        rows.append({h: (x, x + box_w_in / fig_w,
+                         box_top - (BOX_FIRST_ROW_IN + k * BOX_ROW_IN) / fig_h)
+                     for k, h in enumerate(order)})
+    return ax, lax, box_top, rows
+
+
+def draw_recombinations(fig, run, rows, recombinations):
+    """Connect recombining haplotypes in the cartoons with thin solid lines,
+    the colour and width of the dashed transition lines: for each (parent,
+    parent, product), a line from each parent's row on the right edge of the
+    box before the product first appears, both meeting at the product's row
+    on the left edge of its box."""
+    from matplotlib.lines import Line2D
+    for p1, p2, child in recombinations:
+        j = next(i for i, r in enumerate(rows) if child in r)
+        if j == 0 or p1 not in rows[j - 1] or p2 not in rows[j - 1]:
+            raise ValueError(f"{p1} and {p2} are not both in the cartoon "
+                             f"before {child} first appears")
+        child_x, _, child_y = rows[j][child]
+        for p in (p1, p2):
+            _, px, py = rows[j - 1][p]
+            fig.add_artist(Line2D([px, child_x], [py, child_y],
+                                  transform=fig.transFigure, color=LINE_GRAY,
+                                  lw=1, solid_capstyle="round"))
+
+
+def add_panel_labels(fig, ax, lax, box_top, letters, dy_in=0.08):
+    """Bold panel letters in the style of figure_making_RG.py, left-aligned
+    with the y-axis labels: the first at the top of the cartoon row, the
+    second just above the genetic load panel."""
+    fig.canvas.draw()
+    inv = fig.transFigure.inverted()
+    x = inv.transform(ax.yaxis.label.get_window_extent())[0, 0]
+    fig.text(x, box_top, letters[0], fontsize=18, fontweight="bold",
+             va="top", ha="left")
+    fig.text(x, lax.get_position().y1 + dy_in / fig.get_figheight(),
+             letters[1], fontsize=18, fontweight="bold", va="bottom",
+             ha="left")
+
+
+def make_figure(run_numbers, show_drive=SHOW_DRIVE_SITE):
+    """One run: its figure. Several runs: stacked top to bottom in one figure,
+    with panel letters (A, B for the first run's frequencies and genetic load,
+    C, D for the second, ...). The site key is drawn beside the top run."""
+    runs = [load_run(n, show_drive) for n in run_numbers]
+    key = site_key({h for r in runs for h in r["colors"]}, show_drive)
+    key_h_in = len(key) * KEY_LINE_IN
+    layouts = [block_layout(r, key_h_in if i == 0 else 0.0)
+               for i, r in enumerate(runs)]
+    # genetic load axis: 0-0.5 if no run goes above 0.5, otherwise 0-1
+    load_ymax = 0.5 if max(r["load"].max() for r in runs) <= 0.5 else 1.0
+    fig_h = (MARGIN_TOP_IN + sum(l["total"] for l in layouts)
+             + BLOCK_GAP_IN * (len(runs) - 1))
+    fig = plt.figure(figsize=(FIG_WIDTH_IN, fig_h))
+    bottom = 0.0
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    for i in range(len(runs) - 1, -1, -1):     # bottom block first
+        ax, lax, box_top, rows = draw_block(
+            fig, runs[i], layouts[i], bottom, load_ymax,
+            key=key if i == 0 else None, letter_room=len(runs) > 1)
+        if len(runs) > 1:
+            add_panel_labels(fig, ax, lax, box_top, letters[2 * i:2 * i + 2])
+            draw_recombinations(fig, runs[i], rows,
+                                RECOMBINATIONS.get(run_numbers[i], []))
+        bottom += layouts[i]["total"] + BLOCK_GAP_IN
+
+    name = "-".join(str(n) for n in run_numbers)
+    save_path = f"{FIG_DIR}/log-jam-sim{name}.pdf"
+    os.makedirs(FIG_DIR, exist_ok=True)
     fig.savefig(save_path, bbox_inches="tight", pad_inches=0.15)
     plt.close(fig)
     print(f"saved {save_path}")
@@ -399,4 +573,8 @@ def make_haplotype_figure(hap_file=HAP_FILE, save_path=SAVE_PATH,
 
 if __name__ == "__main__":
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
-    make_haplotype_figure()
+    parser = argparse.ArgumentParser(description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("runs", type=int, nargs="+",
+                        help="simulation number(s), N in log-jam-simN.txt")
+    make_figure(parser.parse_args().runs)

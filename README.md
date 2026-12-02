@@ -78,7 +78,7 @@ The SLiM file [WF_multilocus_cluster.slim](WF_multilocus_cluster.slim) was used 
   + Recombination rate = 0.5: `data/updated-s-vs-n-default.csv`
 
 * Data used for the log-jam haplotype figures are included in `data/log-jam-sims.zip`
-  + Ten replicate simulations (`log-jam-sim0.txt` to `log-jam-sim9.txt`) of the multilocus drive with tightly linked target sites, run with [log_jam_sims.sh](log_jam_sims.sh). Each `.txt` file is the SLiM console output, which includes the most common haplotypes in every generation. The matching SLiM `_output.csv` and `_parameters.txt` files are included as well.
+  + Twenty replicate simulations (`log-jam-sim0.txt` to `log-jam-sim19.txt`) of the multilocus drive with tightly linked target sites, run with [log_jam_sims.sh](log_jam_sims.sh). Each `.txt` file is the SLiM console output, which includes the genetic load and the most common haplotypes in every generation. The matching SLiM `_output.csv` and `_parameters.txt` files are included as well.
   + Parameters (all other parameters are at their defaults listed above):
       * `recomb_rate=1e-7`
       * `num_target_loci=4`
@@ -89,4 +89,4 @@ The SLiM file [WF_multilocus_cluster.slim](WF_multilocus_cluster.slim) was used 
 
 [figure_making_RG.py](figure_making_RG.py) made the figures in `figures/Cas9_default_r1-high`, `figures/default_and_r1-high`, `figures/recombination_rate_figures`, and `figures/single_locus`.
 
-[log_jam_figure.py](log_jam_figure.py) made the figures in `figures/log-jam-sims`.
+[log_jam_figure.py](log_jam_figure.py) made the figures in `figures/log-jam-sims` (one per run, plus the main-text figure `log-jam-sim0-2.pdf`, made with `python log_jam_figure.py 0 2`). A steady state is a stretch of at least 200 generations in which the set of haplotypes at ≥5% frequency doesn't change (each cartoon shows that set). Each dashed line marks the transition between two steady states, at the generation where the frequencies of the arriving and departing haplotypes cross (averaged if there are several such pairs).
